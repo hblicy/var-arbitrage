@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import Dict, Iterable, Optional
 
 from config import ExchangeSettings
@@ -23,6 +24,7 @@ class AsterCollector(MarketCollector):
             headers=self.settings.extra_headers,
         )
         self._interval_map: Dict[str, int] = {}
+        self._intervals_refreshed_at: Optional[float] = None
 
     def _normalise_symbol(self, raw_symbol: str) -> Optional[str]:
         """Aster USDT perpetual symbols already match the unified format."""
@@ -38,24 +40,23 @@ class AsterCollector(MarketCollector):
         symbol_set = set(symbols)
         endpoint = self.settings.price_endpoint
 
-        ticker_resp = await self._client.get(endpoint.path)
-        ticker_resp.raise_for_status()
-        tickers_raw = ticker_resp.json()
-
         funding_endpoint = self.settings.funding_endpoint
         if funding_endpoint is None:
             logger.warning("Aster funding endpoint is not configured.")
             return {}
 
-        premium_resp = await self._client.get(funding_endpoint.path)
+        ticker_resp, premium_resp, book_resp, _ = await self._gather_with_semaphore([
+            self._client.get(endpoint.path),
+            self._client.get(funding_endpoint.path),
+            self._client.get("/fapi/v1/ticker/bookTicker"),
+            self._refresh_intervals(),
+        ])
+        ticker_resp.raise_for_status()
+        tickers_raw = ticker_resp.json()
         premium_resp.raise_for_status()
         premium_raw = premium_resp.json()
-
-        book_resp = await self._client.get("/fapi/v1/ticker/bookTicker")
         book_resp.raise_for_status()
         book_raw = book_resp.json()
-
-        await self._refresh_intervals()
 
         if not isinstance(tickers_raw, list):
             logger.warning("Aster returned unexpected ticker payload.")
@@ -109,6 +110,9 @@ class AsterCollector(MarketCollector):
         return markets
 
     async def _refresh_intervals(self) -> None:
+        last_refresh = self._intervals_refreshed_at
+        if last_refresh is not None and time.monotonic() - last_refresh < self.settings.metadata_refresh_seconds:
+            return
         resp = await self._client.get("/fapi/v1/fundingInfo")
         resp.raise_for_status()
         data = resp.json()
@@ -119,6 +123,7 @@ class AsterCollector(MarketCollector):
             for item in data
             if item.get("symbol")
         }
+        self._intervals_refreshed_at = time.monotonic()
 
     async def aclose(self):
         pass

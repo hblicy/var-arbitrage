@@ -277,14 +277,14 @@ class AdditionalCollectors(unittest.IsolatedAsyncioTestCase):
                  'bid1Price': '99', 'ask1Price': '101', 'bid1Size': '1', 'ask1Size': '1',
                  'updatedTime': str(int(NOW * 1000)),
                  'status': 'Trading'} for spec in specs]
+        rates = [{'symbol': row['symbol'], 'fundingRate': '0', 'fundingRateInterval': '1',
+                  'nextUpdate': str(int((NOW+1800)*1000))} for row in specs]
 
         async def get(path, params=None):
             if path == '/api/v1/config/symbols':
                 return Response({'code': '200', 'data': specs})
             if path == '/api/v1/market/funding-rate':
-                return Response({'code': '200', 'data': [
-                    {'symbol': row['symbol'], 'fundingRate': '0', 'fundingRateInterval': '1',
-                     'nextUpdate': str(int((NOW+1800)*1000))} for row in specs],
+                return Response({'code': '200', 'data': rates,
                     'total': '2', 'cursor': '2', 'updatedTime': NOW*1000})
             self.assertEqual(path, '/api/v1/public/market/tickers')
             second = params.get('cursor') == '1'
@@ -302,6 +302,18 @@ class AdditionalCollectors(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['BTCUSDT'].next_funding_time, (NOW+1800)*1000)
         self.assertEqual(result['BTCUSDT'].best_bid, 99)
         self.assertEqual(result['BTCUSDT'].best_ask, 101)
+
+        for record, changes in (
+            (rows[1], {'updatedTime': (NOW - 300) * 1000}),
+            (rows[1], {'lastPrice': '0'}),
+            (rows[1], {'bid1Price': '-1', 'ask1Size': '0'}),
+            (rows[1], {'bid1Size': '0', 'ask1Price': '-1'}),
+            (rates[1], {'fundingRateInterval': '0'}),
+            (rates[1], {'nextUpdate': 'invalid'}),
+        ):
+            with self.subTest(changes=changes), patch.dict(record, changes):
+                result = await collector.fetch_markets([])
+                self.assertEqual(set(result), {'BTCUSDT'})
 
     async def test_popdex_zero_or_missing_top_sizes_are_not_executable_quotes(self):
         collector = self.collector('popdex')
@@ -365,6 +377,19 @@ class AdditionalCollectors(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['AAPLUSDT'].next_funding_time, (NOW+3600)*1000)
         self.assertEqual(collector.settings.symbol_taker_bps['AAPLUSDT'], 10)
         self.assertEqual(collector.settings.symbol_taker_bps['XAUUSDT'], 5)
+
+        for record, changes in (
+            (snapshot['bbos'][1], {'bid': [['102', '2']]}),
+            (contracts[1], {'funding_interval_minutes': 0}),
+            (contracts[1], {'funding_interval_minutes': 'invalid'}),
+        ):
+            with (
+                self.subTest(changes=changes),
+                patch.dict(record, changes),
+                patch.object(collector, '_fetch_snapshot', return_value=snapshot),
+            ):
+                result = await collector.fetch_markets([])
+                self.assertEqual(set(result), {'AAPLUSDT', 'SIVESEK'})
 
     async def test_txflow_percent_funding_and_numeric_coin_do_not_use_list_positions(self):
         collector = self.collector('txflow')

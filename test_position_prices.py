@@ -329,6 +329,11 @@ class VariationalPriceStreamTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.apply(message))
         self.assertEqual(self.quotes, {})
 
+    def test_price_source_clock_may_be_slightly_ahead(self):
+        self.message['pricing']['timestamp'] = '2026-10-28T07:00:00.250Z'
+        self.assertTrue(self.apply(self.message))
+        self.assertEqual(self.quotes['QUSDT'].timestamp, NOW + .25)
+
     async def test_stream_subscribes_only_held_markets_and_closes_on_cancellation(self):
         import websocket
         self.collector._price_instruments = {

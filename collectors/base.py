@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 from abc import ABC, abstractmethod
 from typing import Dict, Iterable, List
+
+from curl_cffi.requests.exceptions import RequestException
 
 from config import ExchangeSettings
 from models import MarketDatum
@@ -50,3 +53,21 @@ class MarketCollector(ABC):
             for coro in coros:
                 if inspect.iscoroutine(coro):
                     coro.close()
+
+    async def _gather_valid_markets(self, fetch_market, rows):
+        errors = []
+
+        async def fetch(symbol, row, volume):
+            try:
+                return await fetch_market(symbol, row, volume)
+            except (RequestException, TimeoutError, ValueError, KeyError, TypeError) as exc:
+                logging.getLogger(type(self).__module__).warning(
+                    "Skipping %s %s: %s", self.settings.name, symbol, exc)
+                errors.append(exc)
+                return None
+
+        results = await self._gather_with_semaphore([fetch(*row) for row in rows])
+        markets = [market for market in results if market is not None]
+        if not markets and errors:
+            raise errors[0]
+        return markets

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import logging
+import math
+import time
 from typing import Dict, Iterable, Optional
 
 from curl_cffi import requests
@@ -28,7 +30,6 @@ class BinanceCollector(MarketCollector):
 
     async def _refresh_intervals(self):
         """Fetch fundingIntervalHours from fundingInfo."""
-        import time
         refresh_seconds = self.settings.metadata_refresh_seconds
         if time.time() - self._last_refresh < refresh_seconds and self._interval_map:
             return
@@ -58,13 +59,15 @@ class BinanceCollector(MarketCollector):
         await self._refresh_intervals()
         symbol_list = list(symbols)
         
-        # 1. Fetch Prices + Volume from 24hr ticker (includes quoteVolume)
-        price_resp = await self._client.get("/fapi/v1/ticker/24hr")
+        price_resp, book_resp, funding_resp = await self._gather_with_semaphore([
+            self._client.get("/fapi/v1/ticker/24hr"),
+            self._client.get("/fapi/v1/ticker/bookTicker"),
+            self._client.get(self.settings.funding_endpoint.path),
+        ])
         price_resp.raise_for_status()
         prices_raw = price_resp.json()
-
-        # 2. Fetch Funding Rates
-        funding_resp = await self._client.get(self.settings.funding_endpoint.path)
+        book_resp.raise_for_status()
+        books = {item["symbol"]: item for item in book_resp.json() if item.get("symbol")}
         funding_resp.raise_for_status()
         funding_raw = funding_resp.json()
 
@@ -79,6 +82,7 @@ class BinanceCollector(MarketCollector):
                 next_funding_map[sym] = float(item["nextFundingTime"])
 
         markets: Dict[str, MarketDatum] = {}
+        current_ms = time.time() * 1000
         for item in prices_raw:
             raw_sym = item.get("symbol")
             if not raw_sym:
@@ -93,8 +97,6 @@ class BinanceCollector(MarketCollector):
                 continue
 
             # Safety: Check timestamp freshness (Binance sometimes returns stale ghost data for delisted tokens)
-            import time
-            current_ms = time.time() * 1000
             ticker_time = item.get("closeTime", 0)
             if ticker_time > 0 and (current_ms - ticker_time) > 3600 * 1000: # Older than 1 hour
                 continue
@@ -102,9 +104,14 @@ class BinanceCollector(MarketCollector):
             price = float(item.get("lastPrice", 0))
             funding = funding_map.get(raw_sym)
             
-            # Extract bid/ask for slippage calculation
-            best_bid = float(item.get("bidPrice", 0)) if item.get("bidPrice") else None
-            best_ask = float(item.get("askPrice", 0)) if item.get("askPrice") else None
+            book = books.get(raw_sym, {})
+            try:
+                best_bid = float(book.get("bidPrice", 0))
+                best_ask = float(book.get("askPrice", 0))
+                if not (0 < best_bid <= best_ask and math.isfinite(best_ask)):
+                    best_bid = best_ask = None
+            except (TypeError, ValueError):
+                best_bid = best_ask = None
             
             # Extract 24h volume (quoteVolume = USDT volume)
             volume_24h = float(item.get("quoteVolume", 0)) if item.get("quoteVolume") else 0.0

@@ -55,22 +55,7 @@ async def run_cycle(
     # can charge the PRE-settlement rate when crossing a boundary
     update_pre_settlement_rates(exchanges_data)
 
-    # Dyamically discover common symbols if none tracked
-    if not symbols:
-        symbols_to_analyze = []
-        # Find intersection of all non-empty market data keys
-        market_sets = [set(data.keys()) for data in exchanges_data.values() if data]
-        if market_sets:
-            common_symbols = set.intersection(*market_sets)
-            if common_symbols:
-                logger.info("自动发现 %d 个共有交易对", len(common_symbols))
-                symbols_to_analyze = sorted(list(common_symbols))
-            else:
-                logger.warning("未自发现共同交易对。")
-        else:
-            logger.warning("所有交易所数据均为空。")
-    else:
-        symbols_to_analyze = symbols
+    symbols_to_analyze = symbols or sorted({symbol for markets in exchanges_data.values() for symbol in markets})
 
     opportunities, _, _ = analyse_markets(symbols_to_analyze, exchanges_data, cfg)
     annotate_entry_check_support(opportunities, collectors)

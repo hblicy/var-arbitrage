@@ -1,7 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { positionViewModel, priceAgeLabel } from './positionViewModel.mjs';
 
-const AUTH_KEY = 'pos_auth_v2'; // upgraded key
 const REFRESH_MS = 5000;
 const POSITION_EXCHANGES = ['variational', 'binance', 'hyperliquid', 'aster', 'lighter', 'arcus', 'risex', 'txflow', 'qfex', 'popdex'];
 
@@ -14,7 +13,6 @@ const PositionsModal = ({ isOpen, onClose }) => {
     const [error, setError] = useState('');
     const [loading, setLoading] = useState(false);
     const refreshTimer = useRef(null);
-    const autoLoginAttempted = useRef(false);
     const positionRequest = useRef(null);
     const [positionError, setPositionError] = useState('');
     const [refreshing, setRefreshing] = useState(false);
@@ -44,14 +42,17 @@ const PositionsModal = ({ isOpen, onClose }) => {
     const [editingUser, setEditingUser] = useState(null); // user being edited
 
     // ── Auth helpers ───────────────────────────────────────────
-    const getAuthHeader = useCallback((u, p) => 'Basic ' + btoa((u || username) + ':' + (p || password)), [username, password]);
+    const getAuthHeader = useCallback((u = username, p = password) => {
+        const utf8 = new TextEncoder().encode(`${u}:${p}`);
+        return 'Basic ' + btoa(Array.from(utf8, byte => String.fromCharCode(byte)).join(''));
+    }, [username, password]);
 
     const handleLogout = useCallback(() => {
         positionRequest.current?.controller.abort();
         positionRequest.current = null;
         setRefreshing(false);
         setPositionError('');
-        localStorage.removeItem(AUTH_KEY);
+        setPassword('');
         setIsLoggedIn(false);
         setCurrentUser(null);
         setPositions({});
@@ -146,7 +147,7 @@ const PositionsModal = ({ isOpen, onClose }) => {
         }
     }, [getAuthHeader]);
 
-    const doLogin = useCallback(async (u, p, save = true) => {
+    const doLogin = useCallback(async (u, p) => {
         setLoading(true);
         setError('');
         try {
@@ -157,7 +158,6 @@ const PositionsModal = ({ isOpen, onClose }) => {
             const user = await res.json();
             setCurrentUser(user);
             setIsLoggedIn(true);
-            if (save) localStorage.setItem(AUTH_KEY, JSON.stringify({ u, p }));
             const initialLoads = [
                 loadPositions({ user, authHeader }),
                 loadReversals({ user, authHeader }),
@@ -175,27 +175,9 @@ const PositionsModal = ({ isOpen, onClose }) => {
 
     const handleLogin = (e) => { e.preventDefault(); doLogin(username, password); };
 
-    // ── Load saved auth on open ────────────────────────────────
     useEffect(() => {
-        if (!isOpen) {
-            autoLoginAttempted.current = false;
-            return;
-        }
-        if (autoLoginAttempted.current) return;
-        autoLoginAttempted.current = true;
-
-        const saved = localStorage.getItem(AUTH_KEY);
-        if (saved) {
-            try {
-                const { u, p } = JSON.parse(saved);
-                setUsername(u || 'admin');
-                setPassword(p || '');
-                if (u && p) doLogin(u, p, false);
-            } catch {
-                localStorage.removeItem(AUTH_KEY);
-            }
-        }
-    }, [isOpen, doLogin]);
+        localStorage.removeItem('pos_auth_v2');
+    }, []);
 
     // ── Auto-refresh ───────────────────────────────────────────
     useEffect(() => {
@@ -253,13 +235,18 @@ const PositionsModal = ({ isOpen, onClose }) => {
 
     const handleDelete = async (posId) => {
         if (!confirm('确认平仓/删除此记录？')) return;
+        setError('');
         try {
-            await fetch(`/api/positions/${encodeURIComponent(posId)}`, {
+            const res = await fetch(`/api/positions/${encodeURIComponent(posId)}`, {
                 method: 'DELETE', headers: { 'Authorization': getAuthHeader() },
             });
+            if (!res.ok) {
+                setError(`删除持仓失败 (HTTP ${res.status})`);
+                return;
+            }
             await loadPositions();
             await loadReversals();
-        } catch { setError('Delete failed'); }
+        } catch { setError('删除持仓失败，请检查网络后重试。'); }
     };
 
     // ── User management ─────────────────────────────────────────

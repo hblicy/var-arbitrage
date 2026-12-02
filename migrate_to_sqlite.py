@@ -9,7 +9,7 @@ Usage:
 
     --owner USERNAME  : Assign all migrated positions to this user (default: admin)
     --dry-run         : Show what would be imported without writing to SQLite
-    --force           : Re-import even if positions already exist in DB
+    --force           : Overwrite imported fields for existing IDs owned by the selected user
 """
 from __future__ import annotations
 
@@ -133,10 +133,15 @@ def migrate(owner_username: str, dry_run: bool = False, force: bool = False):
     # ── Resolve owner ───────────────────────────────────────────
     user = get_user_by_username(owner_username)
     if not user:
-        print(f"[ERROR] User '{owner_username}' not found in DB. Creating...")
         import bcrypt
-        default_password = os.getenv("POSITION_PASS", "admin123").encode()
-        hashed = bcrypt.hashpw(default_password, bcrypt.gensalt()).decode()
+        from config import WEAK_POSITION_PASSWORDS
+
+        password = os.getenv("POSITION_PASS", "")
+        password_bytes = password.encode()
+        if len(password) < 6 or len(password_bytes) > 72 or password in WEAK_POSITION_PASSWORDS:
+            raise SystemExit("Set a non-default POSITION_PASS (6 characters minimum, 72 UTF-8 bytes maximum) to create the migration owner.")
+        print(f"[INFO] User '{owner_username}' not found in DB. Creating...")
+        hashed = bcrypt.hashpw(password_bytes, bcrypt.gensalt()).decode()
         user = create_user(
             username=owner_username,
             password_hash=hashed,
@@ -289,6 +294,7 @@ def migrate(owner_username: str, dry_run: bool = False, force: bool = False):
                     last_signal_at=last_signal_at,
                     last_notified_at=last_notified_at,
                     status=pos_status,
+                    replace_existing=force,
                 )
                 print(f"  [OK] {legacy_id}")
 
@@ -311,6 +317,6 @@ if __name__ == "__main__":
     parser.add_argument("--dry-run", action="store_true",
                         help="Show what would be imported")
     parser.add_argument("--force", action="store_true",
-                        help="Re-import even if already in DB")
+                        help="Overwrite imported fields for matching positions owned by the selected user")
     args = parser.parse_args()
     migrate(args.owner, dry_run=args.dry_run, force=args.force)

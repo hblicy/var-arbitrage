@@ -4,6 +4,8 @@ from __future__ import annotations
 import math
 from typing import Any, Dict
 
+MAX_CLOCK_SKEW_SECONDS = 5
+
 
 def stamp_market_timestamps(data: Dict[str, Any], fetched_at: float) -> None:
     for market in data.values():
@@ -17,12 +19,16 @@ def stamp_market_timestamps(data: Dict[str, Any], fetched_at: float) -> None:
 
 
 def market_price_health(market: Any, *, now: float, max_age: float) -> dict:
-    timestamp = getattr(market, "timestamp", None)
-    fetched_at = getattr(market, "fetched_at", None)
-    source = getattr(market, "timestamp_source", None) or ("exchange" if timestamp is not None else "unknown")
-    valid_time = isinstance(timestamp, (int, float)) and math.isfinite(timestamp) and 0 <= timestamp <= now
-    age = now - timestamp if valid_time else None
-    price = getattr(market, "price", None)
+    def field(name):
+        return market.get(name) if isinstance(market, dict) else getattr(market, name, None)
+
+    timestamp = field("timestamp")
+    fetched_at = field("fetched_at")
+    source = field("timestamp_source") or ("exchange" if timestamp is not None else "unknown")
+    valid_time = (isinstance(timestamp, (int, float)) and math.isfinite(timestamp)
+                  and 0 <= timestamp <= now + MAX_CLOCK_SKEW_SECONDS)
+    age = max(0, now - timestamp) if valid_time else None
+    price = field("price")
     valid_price = isinstance(price, (int, float)) and math.isfinite(price) and price > 0
     if not valid_price:
         status = "missing"

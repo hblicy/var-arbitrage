@@ -94,8 +94,7 @@ export default function FundingRadar({ enabledExchanges }) {
   useEffect(() => {
     refresh();
     const interval = setInterval(() => { if (!document.hidden) refresh(); }, 10000);
-    const timer = setInterval(() => setClock(performance.now()), 500);
-    return () => { clearInterval(interval); clearInterval(timer); scanAbort.current?.abort(); };
+    return () => { clearInterval(interval); scanAbort.current?.abort(); };
   }, [refresh]);
 
   const data = packet?.data;
@@ -103,6 +102,41 @@ export default function FundingRadar({ enabledExchanges }) {
   const now = data ? data.server_now + Math.max(0, clock - packet.received) / 1000 : 0;
   const rows = useMemo(() => selectFundingRows(data?.rows || [], hours, enabledExchanges, search), [data, hours, enabledExchanges, search]);
   const selected = rows.find(row => row.key === selectedKey);
+  const currentCheck = check?.key === selectedKey && check.hours === hours ? check : null;
+
+  useEffect(() => {
+    if (!packet || !rows.length) return;
+    const displayed = rows.slice(0, 100);
+    if (selected && !displayed.includes(selected)) displayed.push(selected);
+    const maxAge = packet.data.market_stale_seconds;
+    const expiryTimes = displayed.flatMap(row => [
+      maxAge && row.status !== 'paused' ? row.timestamp + maxAge : undefined,
+      row.holding_hours === hours && !row.depth?.reason ? row.depth?.expires_at : undefined,
+    ]).filter(Number.isFinite);
+    const manual = currentCheck?.result;
+    if (!manual?.reason && Number.isFinite(manual?.expires_at)) expiryTimes.push(manual.expires_at);
+    const automatic = hours === selected?.holding_hours ? selected.depth : null;
+    let timer;
+    const tick = () => {
+      clearTimeout(timer);
+      if (document.hidden) return;
+      const observed = performance.now();
+      const current = packet.data.server_now + Math.max(0, observed - packet.received) / 1000;
+      setClock(observed);
+      let next = Math.min(...expiryTimes.filter(expiry => expiry >= current));
+      if (selected && signalState(selected, current, maxAge) !== 'paused'
+          && liveDepth(selectFundingDepth(manual, automatic, current), current)) {
+        next = Math.min(next, current + .5);
+      }
+      if (Number.isFinite(next)) timer = setTimeout(tick, Math.max(16, (next - current) * 1000 + 1));
+    };
+    tick();
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange', tick);
+    };
+  }, [packet, rows, selected, hours, currentCheck?.result]);
 
   useEffect(() => {
     if (!selectedKey) return;
@@ -149,7 +183,6 @@ export default function FundingRadar({ enabledExchanges }) {
   };
 
   const currentHistory = history?.key === selectedKey && history.hours === historyHours ? history : null;
-  const currentCheck = check?.key === selectedKey && check.hours === hours ? check : null;
   const selectedPaused = selected && signalState(selected, now, data?.market_stale_seconds) === 'paused';
   const projection = selectedPaused ? null : selected?.projections[String(hours)];
   const selectedDepth = selectedPaused ? null : selectFundingDepth(currentCheck?.result,

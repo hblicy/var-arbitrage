@@ -94,6 +94,7 @@ class QfexCollector(MarketCollector):
         marks = {row['symbol']: row for row in snapshot.get('mark_prices', [])}
         native_map = {row['symbol']: (symbol, row) for symbol, row in self._symbols.items()}
         markets = {}
+        first_error = None
         for row in contracts:
             native = row['ticker_id']
             if row['product_type'] != 'Perpetual' or native not in native_map:
@@ -101,29 +102,37 @@ class QfexCollector(MarketCollector):
             symbol, meta = native_map[native]
             if requested and symbol not in requested:
                 continue
-            quote = quote_currency(meta['quote_asset'])
-            volume = number(row.get('target_volume')) if quote == 'USD' else None
-            if volume is not None and volume < (self.settings.min_volume_usd or 0):
+            try:
+                quote = quote_currency(meta['quote_asset'])
+                volume = number(row.get('target_volume')) if quote == 'USD' else None
+                if volume is not None and volume < (self.settings.min_volume_usd or 0):
+                    continue
+                price = number(row['last_price'])
+                if price is None or price <= 0:
+                    price = number(marks.get(native, {}).get('price'))
+                if price is None or price <= 0:
+                    logger.warning('Skipping QFEX %s: no traded or mark price', native)
+                    continue
+                interval = positive(row['funding_interval_minutes'], 'QFEX funding interval') / 60
+                funding_rate = number(row.get('next_funding_rate'))
+                next_funding = number(row.get('next_funding_rate_timestamp'))
+                bbo = quotes.get(native)
+                bid = ask = None
+                timestamp = min(collected_at, snapshot_at)
+                if bbo is not None:
+                    timestamp = min(timestamp, _timestamp(bbo['time']))
+                    book = order_book(bbo['bid'], bbo['ask'], timestamp, 1)
+                    bid = book['bids'][0][0] if book['bids'] else None
+                    ask = book['asks'][0][0] if book['asks'] else None
+            except (ValueError, TypeError, KeyError, IndexError) as exc:
+                logger.warning('Skipping QFEX %s: %s', native, exc)
+                first_error = first_error or exc
                 continue
-            price = number(row['last_price'])
-            if price is None or price <= 0:
-                price = number(marks.get(native, {}).get('price'))
-            if price is None or price <= 0:
-                logger.warning('Skipping QFEX %s: no traded or mark price', native)
-                continue
-            bbo = quotes.get(native)
-            bid = ask = None
-            timestamp = min(collected_at, snapshot_at)
-            if bbo is not None:
-                timestamp = min(timestamp, _timestamp(bbo['time']))
-                book = order_book(bbo['bid'], bbo['ask'], timestamp, 1)
-                bid = book['bids'][0][0] if book['bids'] else None
-                ask = book['asks'][0][0] if book['asks'] else None
-            next_funding = number(row.get('next_funding_rate_timestamp'))
-            markets[symbol] = MarketDatum(symbol, price, number(row.get('next_funding_rate')), volume,
-                timestamp, self.settings.name, positive(row['funding_interval_minutes'], 'QFEX funding interval') / 60,
+            markets[symbol] = MarketDatum(symbol, price, funding_rate, volume, timestamp, self.settings.name, interval,
                 bid, ask, next_funding * 1000 if next_funding is not None else None,
                 quote_currency=quote, funding_hours=meta.get('market_hours') or {})
+        if not markets and first_error is not None:
+            raise first_error
         logger.info('Fetched %d markets from QFEX', len(markets))
         return markets
 

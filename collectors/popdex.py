@@ -85,6 +85,7 @@ class PopdexCollector(MarketCollector):
         if funding_at is None:
             raise ValueError('PopDEX missing funding snapshot timestamp')
         funding = {row['symbol']: row for row in rates}
+        first_error = None
         for row in rows:
             native = row['symbol']
             if native not in by_native or row['status'] != 'Trading':
@@ -92,20 +93,33 @@ class PopdexCollector(MarketCollector):
             symbol, meta = by_native[native]
             if requested and symbol not in requested:
                 continue
-            timestamp = min(timestamp_ms(row['updatedTime']), funding_at)
-            quote = quote_currency(meta['quoteToken'])
-            volume = number(row.get('turnover24h')) if quote == 'USD' else None
-            if volume is not None and volume < (self.settings.min_volume_usd or 0):
+            try:
+                timestamp = min(timestamp_ms(row['updatedTime']), funding_at)
+                quote = quote_currency(meta['quoteToken'])
+                volume = number(row.get('turnover24h')) if quote == 'USD' else None
+                if volume is not None and volume < (self.settings.min_volume_usd or 0):
+                    continue
+                price = positive(row['lastPrice'], 'PopDEX price')
+                rate = funding.get(native)
+                interval = positive(rate['fundingRateInterval'] if rate else meta['fundingInterval'],
+                                    'PopDEX funding interval')
+                next_time = positive(rate['nextUpdate'], 'PopDEX next funding time') if rate else None
+                funding_rate = number(rate.get('fundingRate')) if rate else None
+                bid = number(row.get('bid1Price')) if (number(row.get('bid1Size')) or 0) > 0 else None
+                ask = number(row.get('ask1Price')) if (number(row.get('ask1Size')) or 0) > 0 else None
+                if (bid is not None and bid < 0) or (ask is not None and ask < 0):
+                    raise ValueError('negative top-of-book price')
+                if bid and ask and bid >= ask:
+                    raise ValueError('crossed order book')
+            except (ValueError, TypeError, KeyError) as exc:
+                logger.warning('Skipping PopDEX %s: %s', native, exc)
+                first_error = first_error or exc
                 continue
-            rate = funding.get(native)
-            interval = positive(rate['fundingRateInterval'] if rate else meta['fundingInterval'], 'PopDEX funding interval')
-            next_time = positive(rate['nextUpdate'], 'PopDEX next funding time') if rate else None
-            bid = number(row.get('bid1Price')) if (number(row.get('bid1Size')) or 0) > 0 else None
-            ask = number(row.get('ask1Price')) if (number(row.get('ask1Size')) or 0) > 0 else None
-            markets[symbol] = MarketDatum(symbol, positive(row['lastPrice'], 'PopDEX price'),
-                number(rate.get('fundingRate')) if rate else None, volume, min(collected_at, timestamp), self.settings.name,
+            markets[symbol] = MarketDatum(symbol, price, funding_rate, volume, min(collected_at, timestamp), self.settings.name,
                 interval, bid or None, ask or None,
                 next_time, quote_currency=quote)
+        if not markets and first_error is not None:
+            raise first_error
         logger.info('Fetched %d markets from PopDEX', len(markets))
         return markets
 

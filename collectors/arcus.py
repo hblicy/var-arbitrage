@@ -54,8 +54,8 @@ class ArcusCollector(MarketCollector):
             volume = _number(row["volume24hNotional"])
             if self.settings.min_volume_usd is not None and volume is not None and volume < self.settings.min_volume_usd:
                 continue
-            tasks.append(self._market(symbol, row, volume))
-        markets = await self._gather_with_semaphore(tasks)
+            tasks.append((symbol, row, volume))
+        markets = await self._gather_valid_markets(self._market, tasks)
         # Prices and funding precede the book requests, so include that wait in their age.
         for market in markets:
             market.timestamp = collected_at
