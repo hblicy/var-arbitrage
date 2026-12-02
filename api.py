@@ -1,26 +1,29 @@
 import asyncio
+import base64
+import binascii
 import logging
+import math
 import time
 from datetime import datetime
 from typing import Dict, List, Optional, Any, Literal
-from fastapi import FastAPI, Depends, HTTPException, Query, status
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import FastAPI, Depends, HTTPException, Query, Request, status
 from starlette.middleware.gzip import GZipMiddleware
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from fastapi.security.utils import get_authorization_scheme_param
 from pydantic import BaseModel, Field
 import sys
-import secrets
 import re
+import bcrypt
 
 # Ensure the parent directory is in the path so we can import our modules
 import os
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
-from config import get_taker_fee_bps, settings
+from config import WEAK_POSITION_PASSWORDS, get_taker_fee_bps, settings
 from collectors.variational import VariationalCollector
 from collectors.binance import BinanceCollector
 from analyzer import analyse_markets
-from notifier import WeChatNotifier, select_binance_variational_alerts
+from notifier import WeChatNotifier, is_wecom_webhook, select_binance_variational_alerts
 from entry_check import annotate_entry_check_support, entry_check_supported as has_entry_check_support, evaluate_entry_quote
 from market_state import dashboard_snapshot, market_price_health, replace_exchange_snapshot
 from funding_monitor import FundingMonitor, route_key
@@ -37,6 +40,7 @@ from logging.handlers import RotatingFileHandler
 formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 # Use RotatingFileHandler to prevent log file from growing indefinitely
 # 10MB per file, max 5 backup files
+os.makedirs("logs", exist_ok=True)
 file_handler = RotatingFileHandler("logs/api.log", maxBytes=10*1024*1024, backupCount=5, encoding='utf-8')
 file_handler.setFormatter(formatter)
 
@@ -50,10 +54,12 @@ logger = logging.getLogger("ArbitrageAPI")
 logger.setLevel(logging.INFO)
 # (Root handler will cover it, but explicit addition is fine)
 
-# Force Uvicorn loggers to use our file handler
-logging.getLogger("uvicorn").addHandler(file_handler)
-logging.getLogger("uvicorn.error").addHandler(file_handler)
-logging.getLogger("uvicorn.access").addHandler(file_handler)
+# Uvicorn disables propagation on these two loggers. uvicorn.error propagates
+# to uvicorn, so it must not attach the same file handler again.
+for logger_name in ("uvicorn", "uvicorn.access"):
+    uvicorn_logger = logging.getLogger(logger_name)
+    uvicorn_logger.handlers[:] = [file_handler]
+    uvicorn_logger.propagate = False
 
 logger.info("Global Logging initialized (Root + Uvicorn + app).")
 
@@ -67,8 +73,24 @@ if sys.platform == 'win32':
 # ===========================
 # Position Management Auth
 # ===========================
-security = HTTPBasic(auto_error=False)
 USERNAME_PATTERN = re.compile(r"^[a-zA-Z0-9_\-]+$")
+
+
+class UTF8HTTPBasic(HTTPBasic):
+    async def __call__(self, request: Request) -> Optional[HTTPBasicCredentials]:
+        scheme, value = get_authorization_scheme_param(request.headers.get("Authorization"))
+        if scheme.lower() != "basic":
+            return None
+        try:
+            username, separator, password = base64.b64decode(value, validate=True).decode("utf-8").partition(":")
+        except (binascii.Error, UnicodeError, ValueError):
+            return None
+        if not separator:
+            return None
+        return HTTPBasicCredentials(username=username, password=password)
+
+
+security = UTF8HTTPBasic(auto_error=False, scheme_name="HTTPBasic")
 
 
 def _validate_username(username: str) -> None:
@@ -85,17 +107,21 @@ def _validate_role(role: str) -> None:
 
 def _verify_password(plain: str, hashed: str) -> bool:
     """Verify Basic Auth password against the users table hash."""
+    password = plain.encode()
+    if len(password) > 72:
+        return False
     try:
-        import bcrypt
-        return bcrypt.checkpw(plain.encode(), hashed.encode())
-    except ImportError:
-        return secrets.compare_digest(plain, hashed)
+        return bcrypt.checkpw(password, hashed.encode())
+    except ValueError:
+        return False
 
 
 def _hash_password(plain: str) -> str:
     """Hash a password for storing in the users table."""
-    import bcrypt
-    return bcrypt.hashpw(plain.encode(), bcrypt.gensalt()).decode()
+    password = plain.encode()
+    if len(plain) < 6 or len(password) > 72 or plain in WEAK_POSITION_PASSWORDS:
+        raise ValueError("Use a non-default password of at least 6 characters and at most 72 UTF-8 bytes")
+    return bcrypt.hashpw(password, bcrypt.gensalt()).decode()
 
 
 def _get_user_by_username(username: str) -> Optional[Dict[str, Any]]:
@@ -122,7 +148,8 @@ def get_current_user(credentials: Optional[HTTPBasicCredentials] = Depends(secur
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Account disabled",
         )
-    if not _verify_password(credentials.password, user["password_hash"]):
+    if (credentials.password in WEAK_POSITION_PASSWORDS
+            or not _verify_password(credentials.password, user["password_hash"])):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid credentials",
@@ -140,17 +167,26 @@ async def startup_event():
     logger.info("Application Startup. Initializing collectors...")
     global collectors_hub, notifier, update_task, funding_monitor
     try:
-        from db import create_user, get_all_users, init_db
+        from db import create_user, get_all_users, get_user_by_username, init_db, update_user
         init_db()
-        if not get_all_users(include_disabled=True):
-            create_user(
-                username=os.getenv("POSITION_USER", "admin"),
-                password_hash=_hash_password(os.getenv("POSITION_PASS", "admin")),
-                display_name="Administrator",
-                role="admin",
-                enabled=True,
-            )
-            logger.info("Default admin user created: %s", os.getenv("POSITION_USER", "admin"))
+        users = get_all_users(include_disabled=True)
+        username = os.getenv("POSITION_USER", "admin")
+        password = os.getenv("POSITION_PASS")
+        if not users:
+            if password:
+                _validate_username(username)
+                create_user(username=username, password_hash=_hash_password(password),
+                            display_name="Administrator", role="admin", enabled=True)
+                logger.info("Initial admin user created: %s", username)
+            else:
+                logger.warning("No position users exist. Set POSITION_PASS to create the initial admin.")
+        elif password:
+            user = get_user_by_username(username)
+            if user and user["role"] == "admin" and user["enabled"] and any(
+                _verify_password(weak, user["password_hash"]) for weak in WEAK_POSITION_PASSWORDS
+            ):
+                update_user(user["id"], password_hash=_hash_password(password))
+                logger.info("Replaced a legacy default password for %s.", username)
         init_tracker()
         logger.info("Position database initialized.")
     except Exception as e:
@@ -182,11 +218,24 @@ async def startup_event():
 
 async def shutdown_event():
     global update_task
-    if update_task is not None:
-        update_task.cancel()
-        with suppress(asyncio.CancelledError):
-            await update_task
+    from collectors.session_pool import session_pool
+
+    try:
+        if update_task is not None:
+            update_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await update_task
+    finally:
         update_task = None
+        try:
+            for key, collector in collectors_hub.items():
+                try:
+                    await collector.aclose()
+                except Exception:
+                    logger.exception("Error closing collector %s.", key)
+        finally:
+            collectors_hub.clear()
+            await session_pool.close_all()
     logger.info("Application Shutdown.")
 
 
@@ -201,16 +250,6 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title="Cross-Exchange Arbitrage Monitor", lifespan=lifespan)
 app.add_middleware(GZipMiddleware, minimum_size=1024)
-
-# Enable CORS for frontend development
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
 
 class MarketInfo(BaseModel):
     price: float
@@ -448,11 +487,22 @@ async def _collect_exchange_loop(key: str, collector, first_attempt: asyncio.Eve
         first_attempt.set()
 
 
+async def _supervise_worker(name, run, *args):
+    while True:
+        try:
+            await run(*args)
+            logger.error("Background worker %s exited unexpectedly.", name)
+        except Exception:
+            logger.exception("Background worker %s failed.", name)
+        await asyncio.sleep(max(.1, settings.schedule.interval_seconds))
+
+
 async def update_data_loop():
     """Publish each exchange independently; analyze the latest snapshots on schedule."""
     first_attempt = asyncio.Event()
-    workers = [asyncio.create_task(_collect_exchange_loop(key, collector, first_attempt),
-                                  name=f"market-collector-{key}")
+    workers = [asyncio.create_task(_supervise_worker(f"market-collector-{key}", _collect_exchange_loop,
+                                                   key, collector, first_attempt),
+                                   name=f"market-collector-{key}")
                for key, collector in collectors_hub.items()]
     variational = collectors_hub.get("variational")
     if isinstance(variational, VariationalCollector):
@@ -460,15 +510,14 @@ async def update_data_loop():
             from db import get_positions
             return {pos["symbol"] for pos in get_positions(status="open")
                     if "variational" in (pos["long_exchange"], pos["short_exchange"])}
-        workers.append(asyncio.create_task(variational.stream_position_prices(
-            held_variational_symbols, live_position_prices), name="variational-position-prices"))
+        name = "variational-position-prices"
+        workers.append(asyncio.create_task(_supervise_worker(
+            name, variational.stream_position_prices, held_variational_symbols, live_position_prices),
+            name=name))
     try:
-        if workers:
+        if collectors_hub:
             await first_attempt.wait()
         while True:
-            for worker in workers:
-                if worker.done() and not worker.cancelled():
-                    worker.result()
             interval = settings.schedule.interval_seconds
             start_time = time.monotonic()
             try:
@@ -489,7 +538,7 @@ async def update_data_loop():
                                                   on_triggered=notifier.send)
             
                 try:
-                    exit_signals = check_exit_signals(cycle_data, settings)
+                    exit_signals = check_exit_signals(cycle_data, settings, live_prices=live_position_prices)
                     if exit_signals:
                         await notifier.send_exit_alerts(exit_signals)
                 except Exception:
@@ -586,7 +635,7 @@ async def get_health():
         }
     
     return {
-        "status": "healthy",
+        "status": "healthy" if update_task is not None and not update_task.done() else "error",
         "last_update": latest_data["last_update"],
         "collectors": collectors_status,
         "exchange_status": latest_data["exchange_status"],
@@ -657,6 +706,8 @@ async def create_user_endpoint(user: UserCreate, _: Dict = Depends(require_admin
     from db import create_user
     _validate_username(user.username)
     _validate_role(user.role)
+    if user.wecom_webhook and not is_wecom_webhook(user.wecom_webhook):
+        raise HTTPException(status_code=400, detail="Invalid WeCom webhook")
     try:
         result = create_user(
             username=user.username,
@@ -686,13 +737,18 @@ async def update_user_endpoint(user_id: str, update: UserUpdate, _: Dict = Depen
     if update.display_name is not None:
         fields["display_name"] = update.display_name
     if update.wecom_webhook is not None:
+        if update.wecom_webhook and not is_wecom_webhook(update.wecom_webhook):
+            raise HTTPException(status_code=400, detail="Invalid WeCom webhook")
         fields["wecom_webhook"] = update.wecom_webhook
     if update.role is not None:
         fields["role"] = update.role
     if update.enabled is not None:
         fields["enabled"] = update.enabled
     if update.password:
-        fields["password_hash"] = _hash_password(update.password)
+        try:
+            fields["password_hash"] = _hash_password(update.password)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not fields:
         raise HTTPException(status_code=400, detail="No fields to update")
 
@@ -771,6 +827,11 @@ async def create_position(pos: PositionCreate, current_user: Dict = Depends(get_
     """Add a new position tagged with the current user."""
     if any(exchange.lower() not in settings.exchanges for exchange in (pos.long_exchange, pos.short_exchange)):
         raise HTTPException(status_code=400, detail='Unknown exchange')
+    if pos.long_exchange.lower() == pos.short_exchange.lower():
+        raise HTTPException(status_code=400, detail="Long and short exchanges must differ")
+    if any(not math.isfinite(value) or value < 0 for value in
+           (pos.entry_qty, pos.entry_price_long, pos.entry_price_short)):
+        raise HTTPException(status_code=400, detail="Quantity and prices must be finite and non-negative")
     
     # Auto-fill entry funding rates: 单边独立判断，缺哪边补哪边
     exchanges_data = latest_data.get("raw_exchanges_data", {})

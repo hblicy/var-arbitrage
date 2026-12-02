@@ -16,6 +16,9 @@ from dotenv import load_dotenv
 load_dotenv()
 
 
+WEAK_POSITION_PASSWORDS = ("admin", "admin123", "change-me")
+
+
 def _env_float(name: str, default: float) -> float:
     """读取浮点型环境变量，失败时回退到默认值。"""
     try:

@@ -22,6 +22,7 @@ import websocket
 
 from collectors.base import MarketCollector
 from config import ExchangeSettings
+from market_state import MAX_CLOCK_SKEW_SECONDS
 from models import MarketDatum
 
 logger = logging.getLogger(__name__)
@@ -149,7 +150,8 @@ class VariationalCollector(MarketCollector):
             price = float(pricing["price"])
             source_time = datetime.fromisoformat(pricing["timestamp"].replace("Z", "+00:00"))
             quoted_at, received_at = source_time.timestamp(), time.time()
-            if source_time.tzinfo is None or not math.isfinite(price) or price <= 0 or quoted_at > received_at:
+            if (source_time.tzinfo is None or not math.isfinite(price) or price <= 0
+                    or quoted_at > received_at + MAX_CLOCK_SKEW_SECONDS):
                 raise ValueError("invalid price or source timestamp")
         except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
             logger.warning("Variational price stream rejected invalid quote for %s.", symbol)

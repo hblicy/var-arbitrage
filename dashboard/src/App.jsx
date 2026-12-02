@@ -404,7 +404,8 @@ function App() {
       if (abortControllerRef.current !== controller) return;
 
       setData((prevData) => {
-        if (!force && getDashboardSignature(prevData) === getDashboardSignature(nextData)) {
+        if (!force && prevData.data_version === nextData.data_version
+            && getDashboardSignature(prevData) === getDashboardSignature(nextData)) {
           return prevData;
         }
         return nextData;

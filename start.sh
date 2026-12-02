@@ -67,7 +67,7 @@ fi
 echo "Starting Nado-Variational Monitor v1.5..."
 # Using uvicorn directly as per requirements
 mkdir -p logs
-nohup uvicorn api:app --host 0.0.0.0 --port 8011 > logs/api.log 2>&1 &
+nohup uvicorn api:app --host 0.0.0.0 --port 8011 > logs/uvicorn-console.log 2>&1 &
 
 # 5. Verification
 NEW_PID=$!
@@ -75,8 +75,9 @@ sleep 2
 if ps -p $NEW_PID > /dev/null; then
     echo "Success! Application started with PID: $NEW_PID"
     echo "Logs are being written to logs/api.log"
-    echo "Dashboard available at http://$(curl -s ifconfig.me):8011"
+    dashboard_host=$(curl -fs --max-time 3 https://ifconfig.me) || dashboard_host=127.0.0.1
+    echo "Dashboard available at http://${dashboard_host:-127.0.0.1}:8011"
 else
-    echo "Failed to start. Check logs/api.log for details."
-    tail logs/api.log
+    echo "Failed to start. Check logs/uvicorn-console.log and logs/api.log for details."
+    tail logs/uvicorn-console.log
 fi

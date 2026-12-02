@@ -197,6 +197,7 @@ class TestCheckExitSignalsPriceInjection(unittest.TestCase):
                     "funding_rate": -0.002,
                     "native_interval_hours": 8,
                     "price": 51000,
+                    "timestamp": time.time(),
                 }
             },
             "hyperliquid": {
@@ -204,6 +205,7 @@ class TestCheckExitSignalsPriceInjection(unittest.TestCase):
                     "funding_rate": -0.004,
                     "native_interval_hours": 8,
                     "price": 51200,
+                    "timestamp": time.time(),
                 }
             }
         }
@@ -259,6 +261,7 @@ class TestCheckExitSignalsPriceInjection(unittest.TestCase):
                 self.funding_rate = funding_rate
                 self.price = price
                 self.native_interval_hours = interval
+                self.timestamp = time.time()
 
         # 设置不利条件：net = short - long = -0.004 - (-0.002) = -0.002 < threshold
         # 价格设置：long_price=52000, short_price=52200（非对称，确保 mtm_pnl != 0）
@@ -401,6 +404,7 @@ class TestPnLCalculationConsistency(unittest.TestCase):
                     "funding_rate": -0.002,
                     "native_interval_hours": 8,
                     "price": 52000,
+                    "timestamp": time.time(),
                 }
             },
             "hyperliquid": {
@@ -408,6 +412,7 @@ class TestPnLCalculationConsistency(unittest.TestCase):
                     "funding_rate": -0.004,
                     "native_interval_hours": 8,
                     "price": 52050,
+                    "timestamp": time.time(),
                 }
             }
         }

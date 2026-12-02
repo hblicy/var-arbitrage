@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import json
 import logging
-from config import get_taker_fee_bps
+import math
+from config import get_taker_fee_bps, settings
 from funding_strategy import funding_window_active, settlement_schedule
+from market_state import market_price_health
 from datetime import datetime, timedelta
 from typing import Dict, List, Any, Optional, TYPE_CHECKING
 
@@ -639,9 +641,17 @@ def _scheduled_exit_funding(long_data, short_data, now):
     return long_data.funding_rate * long_count, short_data.funding_rate * short_count
 
 
+def _funding_terms(market):
+    if isinstance(market, dict):
+        return market.get("funding_rate"), market.get("native_interval_hours") or 8
+    return market.funding_rate, getattr(market, "native_interval_hours", None) or 8
+
+
 def check_exit_signals(
     exchanges_data: Dict[str, Dict],
     cfg: Optional["Settings"] = None,
+    *,
+    live_prices: Optional[Dict] = None,
 ) -> List[Dict[str, Any]]:
     """Check if any positions need to be closed due to unfavorable funding.
 
@@ -665,6 +675,8 @@ def check_exit_signals(
         threshold_minutes = getattr(cfg.thresholds, 'funding_reversal_threshold_minutes', 5)
     threshold_duration = timedelta(minutes=threshold_minutes)
     now = datetime.now()
+    max_age = getattr(cfg, "schedule", settings.schedule).market_stale_seconds
+    live_prices = live_prices or {}
 
     for p_id, pos in positions.items():
         # Skip closed positions
@@ -682,18 +694,14 @@ def check_exit_signals(
 
         if not long_data or not short_data:
             logger.debug(f"Missing data for {symbol}: long_ex={long_ex}, short_ex={short_ex}")
+            _unfavorable_since.pop(p_id, None)
             continue
 
-        if hasattr(long_data, 'funding_rate'):
-            long_rate = long_data.funding_rate or 0
-            short_rate = short_data.funding_rate or 0
-            long_interval = getattr(long_data, 'native_interval_hours', 8) or 8
-            short_interval = getattr(short_data, 'native_interval_hours', 8) or 8
-        else:
-            long_rate = long_data.get('funding_rate', 0) or 0
-            short_rate = short_data.get('funding_rate', 0) or 0
-            long_interval = long_data.get('native_interval_hours', 8) or 8
-            short_interval = short_data.get('native_interval_hours', 8) or 8
+        long_rate, long_interval = _funding_terms(long_data)
+        short_rate, short_interval = _funding_terms(short_data)
+        if any(rate is None or not math.isfinite(rate) for rate in (long_rate, short_rate)):
+            _unfavorable_since.pop(p_id, None)
+            continue
 
         base_interval = 8
         long_rate_scaled = long_rate * (8 / long_interval)
@@ -732,22 +740,21 @@ def check_exit_signals(
                     )
 
                 pnl_info = None
+                current_prices = {}
+                for side, exchange, market in (("long", long_ex, long_data), ("short", short_ex, short_data)):
+                    quote = live_prices.get(symbol, market) if exchange == "variational" else market
+                    health = market_price_health(quote, now=now.timestamp(), max_age=max_age)
+                    current_prices[side] = None
+                    if health["status"] == "fresh":
+                        current_prices[side] = quote.get("price") if isinstance(quote, dict) else quote.price
                 if cfg:
-                    long_taker = get_taker_fee_bps(cfg.exchanges.get(long_ex), pos['symbol']) if hasattr(cfg, 'exchanges') else 5.0
-                    short_taker = get_taker_fee_bps(cfg.exchanges.get(short_ex), pos['symbol']) if hasattr(cfg, 'exchanges') else 5.0
+                    exchanges = getattr(cfg, "exchanges", {})
+                    long_taker = get_taker_fee_bps(exchanges.get(long_ex), symbol, exchange_key=long_ex)
+                    short_taker = get_taker_fee_bps(exchanges.get(short_ex), symbol, exchange_key=short_ex)
 
                     pos_copy = pos.copy()
-                    pos_copy["current_funding_long"] = long_rate_scaled
-                    pos_copy["current_funding_short"] = short_rate_scaled
-
-                    if hasattr(long_data, 'price'):
-                        pos_copy["current_price_long"] = long_data.price
-                    elif isinstance(long_data, dict):
-                        pos_copy["current_price_long"] = long_data.get('price')
-                    if hasattr(short_data, 'price'):
-                        pos_copy["current_price_short"] = short_data.price
-                    elif isinstance(short_data, dict):
-                        pos_copy["current_price_short"] = short_data.get('price')
+                    pos_copy["current_price_long"] = cur_price_long = current_prices["long"]
+                    pos_copy["current_price_short"] = cur_price_short = current_prices["short"]
 
                     pnl_info = estimate_position_pnl(
                         pos_copy,
@@ -759,16 +766,12 @@ def check_exit_signals(
                         entry_qty = pos.get("entry_qty", 0)
                         entry_price_long = pos.get("entry_price_long", 0)
                         entry_price_short = pos.get("entry_price_short", 0)
-                        cur_price_long = pos_copy.get("current_price_long")
-                        cur_price_short = pos_copy.get("current_price_short")
-
-                        mtm_pnl = 0.0
+                        pnl_info["mtm_pnl"] = pnl_info["total_pnl"] = None
                         if entry_qty and entry_price_long and entry_price_short and cur_price_long and cur_price_short:
                             mtm_pnl = (cur_price_long - entry_price_long) * entry_qty + \
                                       (entry_price_short - cur_price_short) * entry_qty
-
-                        pnl_info["mtm_pnl"] = round(mtm_pnl, 2)
-                        pnl_info["total_pnl"] = round(pnl_info["net_pnl"] + mtm_pnl, 2)
+                            pnl_info["mtm_pnl"] = round(mtm_pnl, 2)
+                            pnl_info["total_pnl"] = round(pnl_info["net_pnl"] + mtm_pnl, 2)
 
                 alert_data = {
                     "position_id": p_id,
@@ -794,8 +797,8 @@ def check_exit_signals(
                     "entry_time": pos.get("entry_time", ""),
                     "unfavorable_duration_minutes": elapsed.total_seconds() / 60,
                     "reason": "FUNDING_NEGATIVE_SPREAD",
-                    "current_price_long": pos_copy.get("current_price_long") if pnl_info else None,
-                    "current_price_short": pos_copy.get("current_price_short") if pnl_info else None,
+                    "current_price_long": current_prices["long"],
+                    "current_price_short": current_prices["short"],
                 }
                 if pnl_info:
                     alert_data["pnl"] = pnl_info
@@ -815,9 +818,8 @@ def check_exit_signals(
                 elapsed = now - _unfavorable_since[p_id]
                 logger.info(f"Position {p_id}: Funding recovered after {elapsed.total_seconds()/60:.1f}min (no alert triggered)")
                 del _unfavorable_since[p_id]
-                # Reset health status
-                if owner_id:
-                    _safe_update_position_health(p_id, health_status="healthy", reversal_reason=None, last_signal_at=None)
+            if owner_id and pos.get("health_status") in ("reversal", "watch"):
+                _safe_update_position_health(p_id, health_status="healthy", reversal_reason=None, last_signal_at=None)
 
     return alerts
 
@@ -850,18 +852,14 @@ def check_exit_signals_for_owner(
         short_data = exchanges_data.get(short_ex, {}).get(symbol)
 
         if not long_data or not short_data:
+            _unfavorable_since.pop(p_id, None)
             continue
 
-        if hasattr(long_data, 'funding_rate'):
-            long_rate = long_data.funding_rate or 0
-            short_rate = short_data.funding_rate or 0
-            long_interval = getattr(long_data, 'native_interval_hours', 8) or 8
-            short_interval = getattr(short_data, 'native_interval_hours', 8) or 8
-        else:
-            long_rate = long_data.get('funding_rate', 0) or 0
-            short_rate = short_data.get('funding_rate', 0) or 0
-            long_interval = long_data.get('native_interval_hours', 8) or 8
-            short_interval = short_data.get('native_interval_hours', 8) or 8
+        long_rate, long_interval = _funding_terms(long_data)
+        short_rate, short_interval = _funding_terms(short_data)
+        if any(rate is None or not math.isfinite(rate) for rate in (long_rate, short_rate)):
+            _unfavorable_since.pop(p_id, None)
+            continue
 
         base_interval = 8
         long_rate_scaled = long_rate * (8 / long_interval)

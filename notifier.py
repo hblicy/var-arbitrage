@@ -4,14 +4,22 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
+import tempfile
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Dict, Iterable, List, Optional
 
 from config import NotificationSettings, ThresholdSettings
 from models import ArbitrageOpportunity
 
 logger = logging.getLogger(__name__)
+WECOM_WEBHOOK = re.compile(r"https://qyapi\.weixin\.qq\.com/cgi-bin/webhook/send\?key=[A-Za-z0-9_-]+")
+
+
+def is_wecom_webhook(value: str) -> bool:
+    return WECOM_WEBHOOK.fullmatch(value) is not None
 
 
 def _is_binance_variational_route(opportunity: ArbitrageOpportunity) -> bool:
@@ -57,6 +65,7 @@ class WeChatNotifier:
         self._global_webhook = settings.wechat_webhook
         self._state_file = "notification_state.json"
         self._last_sent: Dict[str, float] = self._load_state()
+        self._in_flight: set[str] = set()
 
     def _load_state(self) -> Dict[str, float]:
         if not os.path.exists(self._state_file):
@@ -69,6 +78,7 @@ class WeChatNotifier:
             return {}
 
     def _save_state(self) -> None:
+        temporary = None
         try:
             cutoff_time = time.time() - (24 * 3600)
             self._last_sent = {
@@ -76,10 +86,17 @@ class WeChatNotifier:
                 for key, value in self._last_sent.items()
                 if value >= cutoff_time
             }
-            with open(self._state_file, "w", encoding="utf-8") as f:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=Path(self._state_file).parent, delete=False
+            ) as f:
+                temporary = Path(f.name)
                 json.dump(self._last_sent, f)
-        except Exception as e:
-            logger.error("Error saving notification state: %s", e)
+            temporary.replace(self._state_file)
+        except OSError:
+            logger.exception("Error saving notification state.")
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     def _is_in_notify_window(self) -> bool:
         offset = getattr(self.settings, "notify_minute_offset", 0)
@@ -93,17 +110,32 @@ class WeChatNotifier:
     async def _post(self, webhook: str, content: str) -> bool:
         from curl_cffi import requests
 
-        async with requests.AsyncSession(timeout=10.0, impersonate="chrome") as client:
-            try:
+        if not is_wecom_webhook(webhook):
+            logger.warning("已跳过非官方企业微信机器人 Webhook。")
+            return False
+        try:
+            async with requests.AsyncSession(timeout=10.0, impersonate="chrome") as client:
                 response = await client.post(
                     webhook,
                     json={"msgtype": "text", "text": {"content": content}},
+                    allow_redirects=False,
                 )
-                response.raise_for_status()
-                return True
-            except Exception as exc:
-                logger.exception("发送企业微信通知失败: %s", exc)
-                return False
+        except requests.RequestsError as exc:
+            logger.warning("企业微信通知请求失败 (%s)。", type(exc).__name__)
+            return False
+        if not 200 <= response.status_code < 300:
+            logger.warning("企业微信通知失败 (HTTP %s)。", response.status_code)
+            return False
+        try:
+            result = response.json()
+        except ValueError:
+            logger.warning("企业微信通知返回无效 JSON。")
+            return False
+        if not isinstance(result, dict) or result.get("errcode") != 0:
+            code = result.get("errcode") if isinstance(result, dict) else None
+            logger.warning("企业微信拒绝通知 (errcode=%s)。", code if isinstance(code, int) else "unknown")
+            return False
+        return True
 
     async def send(self, opportunities: Iterable[ArbitrageOpportunity]) -> None:
         webhook = self._global_webhook
@@ -141,12 +173,15 @@ class WeChatNotifier:
         cooldown = self.settings.cooldown_seconds
         now = time.time()
         final_items = []
+        pending_keys = set()
         for opp in items:
             key = f"{opp.symbol}_{opp.direction}"
+            if key in self._in_flight or key in pending_keys:
+                continue
             last_time = self._last_sent.get(key, 0)
             item_cooldown = cooldown
-            total_apr = getattr(opp, "total_apr", 0) or 0
-            if total_apr > 100:
+            funding_apr = (opp.details.get("funding_daily_bps") or 0) * 365 / 100
+            if funding_apr > 100:
                 item_cooldown = min(cooldown, 600)
 
             if now - last_time < item_cooldown:
@@ -158,16 +193,19 @@ class WeChatNotifier:
                 continue
 
             final_items.append(opp)
+            pending_keys.add(key)
 
         if not final_items:
             return
 
-        if await self._post(webhook, _format_text(final_items)):
-            for opp in final_items:
-                key = f"{opp.symbol}_{opp.direction}"
-                self._last_sent[key] = now
-            self._save_state()
-            logger.info("已发送 %d 条套利通知", len(final_items))
+        self._in_flight.update(pending_keys)
+        try:
+            if await self._post(webhook, _format_text(final_items)):
+                self._last_sent.update(dict.fromkeys(pending_keys, now))
+                self._save_state()
+                logger.info("已发送 %d 条套利通知", len(final_items))
+        finally:
+            self._in_flight.difference_update(pending_keys)
 
     async def send_exit_alerts(self, exit_signals: List[Dict]) -> None:
         """Send reversal alerts to each position owner's webhook."""
@@ -256,8 +294,8 @@ def _format_exit_alerts(signals: List[Dict]) -> str:
         if pnl:
             pnl_line = (
                 f"\nPnL：资金费 ${pnl.get('net_pnl', 0):.2f} | "
-                f"价差 ${pnl.get('mtm_pnl', 0):.2f} | "
-                f"合计 ${pnl.get('total_pnl', pnl.get('net_pnl', 0)):.2f}"
+                f"价差 {_format_pnl(pnl.get('mtm_pnl'))} | "
+                f"合计 {_format_pnl(pnl.get('total_pnl'))}"
             )
 
         price_line = ""
@@ -380,6 +418,10 @@ def _format_text(items: Iterable[ArbitrageOpportunity]) -> str:
     return "\n".join(lines)
 
 
+def _format_pnl(value) -> str:
+    return "待报价" if value is None else f"${value:.2f}"
+
+
 def _format_next_settlement(short_h) -> str:
     try:
         interval_hours = int(short_h)
@@ -388,17 +430,12 @@ def _format_next_settlement(short_h) -> str:
     if interval_hours <= 0:
         return ""
 
-    now_dt = datetime.now()
-    settlement_hours = list(range(0, 24, interval_hours))
-    current_fractional = now_dt.hour + now_dt.minute / 60.0
-    next_settle_hour = next((h for h in settlement_hours if h > current_fractional), None)
-    if next_settle_hour is None:
-        next_settle_hour = settlement_hours[0] + 24
-
-    hours_until = next_settle_hour - current_fractional
-    minutes_until = hours_until * 60
-    next_hour_display = next_settle_hour % 24
-    return f"\n下次 Short 结算：约 {next_hour_display:02d}:00（剩余 {minutes_until:.0f} 分钟）"
+    now = datetime.now(timezone.utc)
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    next_hour = min(24, (now.hour // interval_hours + 1) * interval_hours)
+    settlement = midnight + timedelta(hours=next_hour)
+    minutes_until = (settlement - now).total_seconds() / 60
+    return f"\n下次 Short 结算：约 {settlement:%H:%M} UTC（剩余 {minutes_until:.0f} 分钟）"
 
 
 def _coalesce(*values):

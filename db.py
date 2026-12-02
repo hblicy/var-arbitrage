@@ -294,8 +294,7 @@ def create_position(
     """Create a new position belonging to owner_id (auto-generates ID)."""
     now_dt = datetime.now()
     now = now_dt.isoformat()
-    ts_suffix = now_dt.strftime("%m%d%H%M%S")
-    position_id = f"{symbol.upper()}_{long_exchange.lower()}_{short_exchange.lower()}_{ts_suffix}".upper()
+    position_id = f"{symbol}_{long_exchange}_{short_exchange}_{uuid.uuid4().hex}".upper()
 
     position = {
         "id": position_id,
@@ -384,6 +383,8 @@ def create_position_from_migration(
     last_signal_at: Optional[str] = None,
     last_notified_at: Optional[float] = None,
     status: str = "open",
+    *,
+    replace_existing: bool = False,
 ) -> Dict[str, Any]:
     """Insert a position preserving the legacy ID and all accumulated state.
 
@@ -448,25 +449,23 @@ def create_position_from_migration(
         "updated_at": now,
     }
 
+    columns = ", ".join(position)
+    values = ", ".join("?" for _ in position)
+    sql = f"INSERT INTO positions ({columns}) VALUES ({values})"
+    if replace_existing:
+        updates = ", ".join(f"{column} = excluded.{column}" for column in position
+                            if column not in {"id", "owner_id", "created_at"})
+        sql += f" ON CONFLICT(id) DO UPDATE SET {updates} WHERE positions.owner_id = excluded.owner_id"
+
     with _write_lock:
         with _get_conn() as conn:
-            cur = conn.cursor()
-            cur.execute("""
-                INSERT INTO positions (
-                    id, symbol, direction, long_exchange, short_exchange,
-                    entry_funding_long, entry_funding_short, entry_qty,
-                    entry_price_long, entry_price_short, entry_time,
-                    owner_id, health_status, reversal_reason, last_signal_at, last_notified_at,
-                    cumulative_funding, funding_history,
-                    current_funding_long, current_funding_short,
-                    current_price_long, current_price_short,
-                    last_settlement_long, last_settlement_short,
-                    pre_settlement_rate_long, pre_settlement_rate_short,
-                    snapshot_time_long, snapshot_time_short,
-                    snapshot_interval_long, snapshot_interval_short,
-                    status, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, tuple(position.values()))
+            cur = conn.execute(sql, tuple(position.values()))
+            if replace_existing:
+                if not cur.rowcount:
+                    raise ValueError("Existing position belongs to a different owner")
+                position["created_at"] = conn.execute(
+                    "SELECT created_at FROM positions WHERE id = ?", (position["id"],)
+                ).fetchone()["created_at"]
             conn.commit()
 
     logger.info(

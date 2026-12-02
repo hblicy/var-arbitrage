@@ -110,12 +110,17 @@ class LighterCollector(MarketCollector):
         for item in funding_list:
             if isinstance(item, dict) and item.get("exchange") == "lighter":
                 raw_rate = item.get('rate')
-                rate = float(raw_rate) if raw_rate not in (None, '') else None
-                if rate is not None and not math.isfinite(rate):
-                    raise ValueError(f"Lighter {item.get('symbol')}: invalid funding rate")
+                try:
+                    rate = float(raw_rate) if raw_rate not in (None, '') else None
+                    if rate is not None and not math.isfinite(rate):
+                        raise ValueError("invalid funding rate")
+                except (ValueError, TypeError) as exc:
+                    logger.warning("Lighter %s: funding rate unavailable (%s)", item.get("symbol"), exc)
+                    rate = None
                 funding_map[item.get("symbol")] = rate
 
         stats, quoted_at = await asyncio.to_thread(self._fetch_market_stats)
+        first_error = None
         
         for item in ob_data:
             # We want perpetual markets
@@ -132,34 +137,39 @@ class LighterCollector(MarketCollector):
             
             # Lighter uses 'last_trade_price' and 'daily_quote_token_volume'
             price_str = item.get("last_trade_price")
-            if not price_str:
+            if price_str in (None, ""):
                 continue
-            price = float(price_str)
-            
-            quote = stats.get(str(item['market_id']))
-            best_bid = best_ask = None
-            if quote is None:
-                logger.warning('Lighter %s: missing top-of-book snapshot', norm_sym)
-            else:
-                if quote.get('market_id') != item['market_id'] or quote.get('symbol') != raw_sym:
-                    raise ValueError(f'Lighter {norm_sym}: mismatched market stats')
-                bid, ask = quote.get('best_bid_price'), quote.get('best_ask_price')
-                if bid is not None and ask is not None:
-                    bid, ask = float(bid), float(ask)
-                    if not math.isfinite(bid) or not math.isfinite(ask) or bid < 0 or ask < 0:
-                        raise ValueError(f'Lighter {norm_sym}: invalid top-of-book prices')
-                    if bid > 0 and ask > 0:
-                        if bid >= ask:
-                            raise ValueError(f'Lighter {norm_sym}: crossed top-of-book prices')
-                        best_bid, best_ask = bid, ask
+            try:
+                price = float(price_str)
+                if not math.isfinite(price) or price <= 0:
+                    raise ValueError('invalid last trade price')
+                volume_str = item.get("daily_quote_token_volume")
+                volume = float(volume_str) if volume_str else 0.0
+                quote = stats.get(str(item['market_id']))
+                best_bid = best_ask = None
+                if quote is None:
+                    logger.warning('Lighter %s: missing top-of-book snapshot', norm_sym)
+                else:
+                    if quote.get('market_id') != item['market_id'] or quote.get('symbol') != raw_sym:
+                        raise ValueError('mismatched market stats')
+                    bid, ask = quote.get('best_bid_price'), quote.get('best_ask_price')
+                    if bid is not None and ask is not None:
+                        bid, ask = float(bid), float(ask)
+                        if not math.isfinite(bid) or not math.isfinite(ask) or bid < 0 or ask < 0:
+                            raise ValueError('invalid top-of-book prices')
+                        if bid > 0 and ask > 0:
+                            if bid >= ask:
+                                raise ValueError('crossed top-of-book prices')
+                            best_bid, best_ask = bid, ask
+            except (ValueError, TypeError) as exc:
+                logger.warning('Skipping Lighter %s: %s', norm_sym, exc)
+                first_error = first_error or exc
+                continue
             
             # funding_map key is 'BTC' etc.
             funding_rate = funding_map.get(raw_sym)
             if funding_rate is None:
                 logger.warning('Lighter %s: funding rate unavailable', norm_sym)
-            
-            volume_str = item.get("daily_quote_token_volume")
-            volume = float(volume_str) if volume_str else 0.0
             
             markets[norm_sym] = MarketDatum(
                 symbol=norm_sym,
@@ -175,6 +185,8 @@ class LighterCollector(MarketCollector):
                 best_ask=best_ask,
             )
             
+        if not markets and first_error is not None:
+            raise first_error
         logger.info("Fetched %d markets from Lighter.", len(markets))
         # Follow successful scan boundaries, not request timing: normal network
         # jitter must not carry the previous scan's depth quota into this one.

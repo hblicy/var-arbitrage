@@ -216,6 +216,24 @@ class TestDepthCollectors(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(market.best_bid)
         self.assertIsNone(market.best_ask)
 
+    async def test_lighter_keeps_other_markets_when_one_book_or_trade_price_is_invalid(self):
+        collector, _ = self.collector('lighter')
+        collector._market_ids = {'BTCUSDT': 1, 'ETHUSDT': 4}
+        rows = [{'symbol': symbol, 'market_id': market_id, 'market_type': 'perp',
+                 'last_trade_price': 100} for symbol, market_id in [('BTC', 1), ('ETH', 4)]]
+        quote = {'symbol': 'ETH', 'market_id': 4, 'best_bid_price': '99', 'best_ask_price': '101'}
+        self.stats['market_stats']['4'] = quote
+        with patch.object(collector, '_load_market_details', new_callable=AsyncMock, return_value=rows):
+            for record, changes in (
+                (quote, {'best_bid_price': '102'}),
+                (rows[1], {'last_trade_price': 'invalid'}),
+                (rows[1], {'last_trade_price': 'nan'}),
+                (rows[1], {'last_trade_price': '-1'}),
+            ):
+                with self.subTest(changes=changes), patch.dict(record, changes):
+                    result = await collector.fetch_markets([])
+                    self.assertEqual(set(result), {'BTCUSDT'})
+
     async def test_lighter_snapshot_rejects_stale_source_and_mismatched_market(self):
         for change in ('stale', 'symbol', 'invalid_price'):
             collector, _ = self.collector('lighter')
