@@ -226,6 +226,7 @@ tail -100 logs/api.log
 - `config.py`: **交易所大全集**。各个交易所独立的数据转换模型（Endpoint 配置、默认费率等），在此可开关。
 - `collectors/`: **异构数据抓取层**。比如 `hyperliquid.py`、`binance.py`，全部继承 `MarketCollector` 以抹平各 API 协议差异（REST, GraphQL, 网页抓取解析等）。
 - `dashboard/`: WebUI 纯静态前端文件（HTML, JS, CSS）。
+- `tests/` 存放后端 Python 测试，新增 `test_*.py` 文件也放在这里。在仓库根目录运行 `python -m unittest discover -s tests`。
 
 ## 🔹 免责声明
 加密货币衍生品交易具有极大风险。此服务提供的所有 "Spread（差价）" 和 "Funding Rate（资金费）" 均基于当下接口返回快照估算，网络延迟和吃单深度的不足都可能导致真实交易滑点远大于预期。请小资金测试确然后才用。
